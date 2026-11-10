@@ -645,8 +645,9 @@ pub fn mark_displayed_transactions_reorganized_and_return(
 /// Retrieves displayed transactions that contain a specific payment reference.
 ///
 /// The payref column stores a JSON array of payment references. This function
-/// searches for transactions where the payref column contains the specified
-/// payment reference string.
+/// matches one whole payment reference element in that array (prefixes or
+/// substrings do not match), while still ignoring ASCII case because the
+/// underlying query uses `LIKE`.
 ///
 /// # Parameters
 ///
@@ -668,8 +669,12 @@ pub fn get_displayed_transactions_by_payref(
         "DB: Fetching displayed transactions by payref"
     );
 
-    // The payref column stores a JSON array, so we use LIKE to search within it: we
-    // look for the payref as a substring of the serialized array.
+    if payref.is_empty() || payref.contains(['"', ',', '\\']) {
+        return Ok(Vec::new());
+    }
+
+    // The payref column stores a JSON array, so we use LIKE to search within it
+    // for one whole quoted payment reference element (ASCII case-insensitive).
     //
     // `payref` comes straight off the URL path. Binding it as a parameter stops SQL
     // injection but not *pattern* injection: `%` and `_` are wildcards inside a LIKE
@@ -678,7 +683,11 @@ pub fn get_displayed_transactions_by_payref(
     // the wildcards so the pattern only ever matches the literal payref, and bound
     // the result set so one request cannot ask the wallet to serialize an unbounded
     // number of transactions.
-    let search_pattern = format!("%{}%", escape_like_pattern(payref));
+    //
+    // Wrapping the escaped literal in JSON string quotes (`"..."`) after rejecting
+    // `"`, `,`, and `\` ensures substrings, prefixes, and inter-element delimiters
+    // (such as `,` between `["a","b"]`) cannot match.
+    let search_pattern = format!("%\"{}\"%", escape_like_pattern(payref));
 
     let mut stmt = conn.prepare_cached(
         r#"
@@ -778,5 +787,21 @@ mod tests {
         let found = get_displayed_transactions_by_payref(&conn, account_id, &target).expect("query");
         assert_eq!(found.len(), 1, "the literal payref must still match its transaction");
         assert_eq!(found.first().expect("one match").id, TxId::from(1_u64));
+
+        // Insert a multi-payref transaction to ensure delimiter queries like `,`
+        // cannot match the `","` boundary between array elements.
+        let mut multi = transaction_with_payref(account_id, 3, 0xCC);
+        multi.details.sent_payrefs.push(FixedHash::from([0xDD; 32]));
+        insert_displayed_transaction(&conn, &multi).expect("insert 3");
+
+        // Substrings, JSON punctuation, delimiters, and empty queries must not match.
+        for non_exact in ["", "[", "]", "\"", ",", ", ", "\\", "aa", &"aa".repeat(31)] {
+            let matches = get_displayed_transactions_by_payref(&conn, account_id, non_exact).expect("query");
+            assert!(
+                matches.is_empty(),
+                "non-exact payref query {non_exact:?} must match nothing, got {}",
+                matches.len()
+            );
+        }
     }
 }
