@@ -167,7 +167,7 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
 
     let mut deleted_entries = 0usize;
     let mut deleted_history = 0usize;
-    if !heights.is_empty() {
+    if !stripped.is_empty() {
         let own_sends = completed_transaction_ids(&tx, account_id)?;
         for entry in db::get_displayed_transactions_by_account(&tx, account_id)? {
             let built_in_block = heights.contains(&entry.blockchain.block_height) && !own_sends.contains(&entry.id);
@@ -280,6 +280,7 @@ mod tests {
         key_manager::wallet_types::{SeedWordsWallet, WalletType},
         transaction_components::{OutputType, Transaction, TransactionKernel, memo_field::TxType},
     };
+    use tari_utilities::hex::Hex;
     use tempfile::{TempDir, tempdir};
 
     use super::*;
@@ -365,6 +366,8 @@ mod tests {
                     })
                     .collect(),
             )
+            // A payment reference for each listed output, as a claim's sent hashes gave one
+            .sent_output_hashes(outputs.to_vec())
             .build(id)
             .unwrap();
         insert_displayed_transaction(conn, &entry).unwrap();
@@ -607,6 +610,46 @@ mod tests {
                 .is_none()
         );
         assert_eq!(parses(), before);
+    }
+
+    #[test]
+    fn an_entry_listing_a_rolled_back_row_below_the_tip_is_deleted_without_a_rollback() {
+        let (_temp, pool, account_id, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let (received, received_hash) = store(&conn, account_id, &key_manager, false, 40);
+        conn.execute(
+            "UPDATE outputs SET deleted_at = CURRENT_TIMESTAMP, deleted_in_block_height = 40 WHERE id = ?1",
+            [received],
+        )
+        .unwrap();
+        insert_entry(&conn, account_id, TxId::from(4u64), 40, &[received_hash]);
+        let entries = db::get_displayed_transactions_by_account(&conn, account_id).unwrap();
+        let payref = entries
+            .first()
+            .and_then(|entry| entry.details.sent_payrefs.first())
+            .unwrap()
+            .to_hex();
+        db::save_payref_history(&conn, account_id, TxId::from(4u64), &payref, None).unwrap();
+
+        assert!(
+            strip_received_memo_claims(&mut conn, account_id, &key_manager, None)
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(entry_ids(&conn, account_id).is_empty());
+        assert!(
+            db::get_displayed_transactions_by_payref(&conn, account_id, &payref)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db::get_transaction_id_by_historical_payref(&conn, account_id, &payref)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(tip_heights(&conn, account_id), vec![50, 100]);
+        assert!(is_checked(&conn, account_id));
     }
 
     #[test]
