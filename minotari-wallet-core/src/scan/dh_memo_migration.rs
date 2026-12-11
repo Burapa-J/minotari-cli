@@ -32,7 +32,7 @@ use crate::{
 struct StoredOutputRow {
     id: i64,
     mined_in_block_height: i64,
-    active: bool,
+    rolled_back: bool,
     wallet_output_json: String,
 }
 
@@ -40,7 +40,8 @@ struct StoredOutputRow {
 fn outputs_page(conn: &Connection, account_id: i64, after_id: i64) -> WalletDbResult<Vec<StoredOutputRow>> {
     let mut stmt = conn.prepare_cached(
         r#"
-        SELECT id, mined_in_block_height, deleted_at IS NULL AS active, wallet_output_json
+        SELECT id, mined_in_block_height,
+               deleted_at IS NOT NULL AND deleted_in_block_height IS NOT NULL AS rolled_back, wallet_output_json
         FROM outputs
         WHERE account_id = :account_id AND id > :after_id
         ORDER BY id
@@ -87,13 +88,14 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
         return Ok(None);
     }
 
-    // Rows an earlier rollback removed at or above this height are found again by the next scan; ones below it are
-    // in blocks already scanned again, whose history is no longer theirs
+    // Rows a rollback removed at or above this height are found again by the next scan; ones below it are in blocks
+    // already scanned again, whose history is no longer theirs. A row removed otherwise (one invalidated because the
+    // wallet cannot spend it alone) is still in its block, which nothing scans again unless rolled back to
     let resume_height =
         db::get_latest_scanned_tip_block_by_account(&tx, account_id)?.map_or(0, |tip| tip.height.saturating_add(1));
     let mut stripped = HashSet::new();
-    // Heights of active rows, which the rollback reads again, and of all rows whose block is read again
-    let mut active_heights = BTreeSet::new();
+    // Heights of rows not rolled back, which the rollback reads again, and of all rows whose block is read again
+    let mut rewind_heights = BTreeSet::new();
     let mut heights = BTreeSet::new();
     let mut last_id = 0i64;
     loop {
@@ -135,10 +137,10 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
             stripped.insert(output.output_hash());
             #[allow(clippy::cast_sign_loss)]
             let height = row.mined_in_block_height as u64;
-            if row.active {
-                active_heights.insert(height);
+            if !row.rolled_back {
+                rewind_heights.insert(height);
             }
-            if row.active || height >= resume_height {
+            if !row.rolled_back || height >= resume_height {
                 heights.insert(height);
             }
         }
@@ -164,7 +166,7 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
             )?);
         }
     }
-    let rollback = match active_heights.first() {
+    let rollback = match rewind_heights.first() {
         Some(&from_height) => Some(reorg::rollback_from_height(
             &tx,
             account_id,
@@ -187,7 +189,7 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
             deleted_entries = deleted_entries,
             deleted_reference_history = deleted_history,
             rebuilt_heights:? = heights,
-            rewound_to:? = active_heights.first();
+            rewound_to:? = rewind_heights.first();
             "Received memo check: stripped transaction details from received outputs and rewound to rebuild their history"
         );
     }
@@ -494,7 +496,8 @@ mod tests {
         let (below, _) = store(&conn, account_id, &key_manager, false, 40);
         let (above, _) = store(&conn, account_id, &key_manager, false, 150);
         conn.execute(
-            "UPDATE outputs SET deleted_at = CURRENT_TIMESTAMP WHERE id IN (?1, ?2)",
+            "UPDATE outputs SET deleted_at = CURRENT_TIMESTAMP, deleted_in_block_height = mined_in_block_height
+             WHERE id IN (?1, ?2)",
             [below, above],
         )
         .unwrap();
@@ -518,6 +521,39 @@ mod tests {
         );
         assert_eq!(tip_heights(&conn, account_id), vec![50, 100]);
         assert!(is_checked(&conn, account_id));
+    }
+
+    #[test]
+    fn an_invalidated_row_is_rewound_to_like_an_active_one() {
+        let (_temp, pool, account_id, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        // Taken out of the funds by the exclusive spend check, not by a rollback: still in its block at 50
+        let (received, received_hash) = store(&conn, account_id, &key_manager, false, 50);
+        conn.execute(
+            "UPDATE outputs SET status = ?1, deleted_at = CURRENT_TIMESTAMP WHERE id = ?2",
+            rusqlite::params![OutputStatus::Invalid.to_string(), received],
+        )
+        .unwrap();
+        // The entry the claim built, and the wallet's change shown as received
+        insert_entry(&conn, account_id, TxId::from(4u64), 50, &[received_hash]);
+        insert_entry(&conn, account_id, TxId::from(5u64), 50, &[FixedHash::from([3u8; 32])]);
+
+        let rollback = strip_received_memo_claims(&mut conn, account_id, &key_manager, None)
+            .unwrap()
+            .expect("rolled back");
+
+        assert_eq!(rollback.rolled_back_from_height, 50);
+        assert!(entry_ids(&conn, account_id).is_empty());
+        assert!(tip_heights(&conn, account_id).is_empty());
+        // The rollback leaves it invalid
+        let (status, deleted): (String, bool) = conn
+            .query_row(
+                "SELECT status, deleted_at IS NOT NULL FROM outputs WHERE id = ?1",
+                [received],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status, deleted), (OutputStatus::Invalid.to_string(), true));
     }
 
     #[test]
