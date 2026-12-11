@@ -4029,30 +4029,108 @@ mod tests {
             outputs: Vec<TransactionOutput>,
         }
 
-        /// A wallet scanned to 1500 holding 60_000 and 40_000, on a chain whose tip `B` spends both (`with_spend`)
-        /// with no pending entry for the send, holding its change of 89_000 whose memo says 100_000 left the wallet,
-        /// and a 1 uT output from anyone whose memo claims a 60_000 burn that sent `sent_hash()`. Outputs are in that
-        /// order, the change only `with_spend`.
+        /// Stores the wallet's 60_000 and 40_000 (`with_spend`) and returns the inputs and outputs of block `B`: it
+        /// spends both with no pending entry for the send and holds their change of 89_000, whose memo says 100_000
+        /// left the wallet (all only `with_spend`), and a 1 uT output from anyone whose memo claims a 60_000 burn
+        /// that sent `sent_hash()`.
+        fn block_b_utxos(
+            conn: &rusqlite::Connection,
+            account_id: i64,
+            key_manager: &KeyManager,
+            with_spend: bool,
+        ) -> (Vec<FixedHash>, Vec<TransactionOutput>) {
+            let mut inputs = Vec::new();
+            let mut outputs = Vec::new();
+            if with_spend {
+                inputs.push(store_spendable(conn, account_id, key_manager, 60_000));
+                inputs.push(store_spendable(conn, account_id, key_manager, 40_000));
+                let change_memo = claim(10_000, 1_000, TxType::PaymentToOther, Vec::new(), b"");
+                outputs.push(output_with_memo(key_manager, 89_000, change_memo, true));
+            }
+            let claimed = claim(59_999, 0, TxType::Burn, vec![sent_hash()], b"ref-42");
+            outputs.push(output_with_memo(key_manager, 1, claimed, false));
+            (inputs, outputs)
+        }
+
+        /// A wallet scanned to 1500 on a chain whose tip is block `B` (see [`block_b_utxos`]).
         async fn block_b(with_spend: bool) -> Block {
             let chain = MockChain::new(B);
             let tip_utxos = chain.tip_utxos.clone();
             let setup = setup_chain(1500, chain, 1_000).await;
             let key_manager = account(&setup.pool).get_key_manager("password").expect("key manager");
             let conn = setup.pool.get().expect("conn");
-            let mut inputs = Vec::new();
-            let mut outputs = Vec::new();
-            if with_spend {
-                inputs.push(store_spendable(&conn, setup.account_id, &key_manager, 60_000));
-                inputs.push(store_spendable(&conn, setup.account_id, &key_manager, 40_000));
-                let change_memo = claim(10_000, 1_000, TxType::PaymentToOther, Vec::new(), b"");
-                outputs.push(output_with_memo(&key_manager, 89_000, change_memo, true));
-            }
-            let claimed = claim(59_999, 0, TxType::Burn, vec![sent_hash()], b"ref-42");
-            outputs.push(output_with_memo(&key_manager, 1, claimed, false));
+            let (inputs, outputs) = block_b_utxos(&conn, setup.account_id, &key_manager, with_spend);
             *tip_utxos.lock().expect("tip utxos") = (outputs.clone(), inputs.iter().map(|h| h.to_vec()).collect());
             drop(conn);
             Block {
                 setup,
+                key_manager,
+                inputs,
+                outputs,
+            }
+        }
+
+        /// As [`block_b`] with spend, but the wallet's database is built, scanned to `B` and given its history as a
+        /// release at migration 40 left it, and only then opened by this one.
+        async fn block_b_from_migration_40() -> Block {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("coordinator.db");
+            // The account as `create_account` stores it, which writes columns of later migrations
+            let scratch = init_db(dir.path().join("scratch.db")).expect("scratch db");
+            let scratch = scratch.get().expect("conn");
+            let wallet = WalletType::SeedWords(SeedWordsWallet::construct_new(CipherSeed::random()).unwrap());
+            create_account(&scratch, "default", &wallet, "password").unwrap();
+            let key_manager = get_account_by_name(&scratch, "default")
+                .unwrap()
+                .unwrap()
+                .get_key_manager("password")
+                .unwrap();
+
+            let mut conn = rusqlite::Connection::open(&path).expect("open");
+            conn.execute_batch("PRAGMA foreign_keys = ON;").expect("pragma");
+            crate::db::migrate_to_version(&mut conn, 40).expect("migration 40");
+            conn.execute(
+                "ATTACH DATABASE ?1 AS scratch",
+                [dir.path().join("scratch.db").to_str().unwrap()],
+            )
+            .expect("attach");
+            conn.execute(
+                "INSERT INTO accounts (friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday,
+                                       exclusive_spend_checked)
+                 SELECT friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday, 1
+                 FROM scratch.accounts",
+                [],
+            )
+            .expect("account");
+            conn.execute("DETACH DATABASE scratch", []).expect("detach");
+            let account_id = conn.last_insert_rowid();
+            for height in [1, 1500] {
+                insert_scanned_tip_block(&conn, account_id, height, &block_hash(height as u64)).expect("tip");
+            }
+            let (inputs, outputs) = block_b_utxos(&conn, account_id, &key_manager, true);
+            process_as_before(&mut conn, account_id, &key_manager, &inputs, &outputs);
+            drop(conn);
+
+            let chain = MockChain::new(B);
+            *chain.tip_utxos.lock().expect("tip utxos") =
+                (outputs.clone(), inputs.iter().map(|h| h.to_vec()).collect());
+            let server = MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(chain)
+                .mount(&server)
+                .await;
+            let pool = init_db(path).expect("init db");
+            let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+            let coordinator = new_coordinator(&pool, &server, EventChannel::Unbounded(sender), 1_000);
+            Block {
+                setup: Setup {
+                    coordinator,
+                    events,
+                    pool,
+                    account_id,
+                    server,
+                    _dir: dir,
+                },
                 key_manager,
                 inputs,
                 outputs,
@@ -4110,8 +4188,8 @@ mod tests {
             assert!(entry.details.inputs.is_empty());
         }
 
-        /// One send of both inputs with its change, and the received output as a plain receipt.
-        fn assert_send_and_receipt(block: &Block) {
+        /// One send of both inputs with its change, and the received output as a plain receipt. Returns the send.
+        fn assert_send_and_receipt(block: &Block) -> DisplayedTransaction {
             let mut entries = entries_at_b(&block.setup);
             entries.sort_by_key(|entry| entry.details.inputs.is_empty());
             assert_eq!(entries.len(), 2, "{entries:?}");
@@ -4125,6 +4203,7 @@ mod tests {
             let change: Vec<_> = send.details.outputs.iter().map(|o| o.hash).collect();
             assert_eq!(change, vec![block.outputs[0].hash()]);
             assert_plain_receipt(&entries[1], &block.outputs[1]);
+            send.clone()
         }
 
         #[tokio::test]
@@ -4144,46 +4223,58 @@ mod tests {
             assert_plain_receipt(&entries[0], &block.outputs[0]);
             assert_no_entry_has_the_claimed_payref(&block.setup);
         }
-        /// Stores block `B` as earlier versions did: memos as decrypted, and history built from them.
-        fn store_as_before(block: &Block) {
-            let mut conn = block.setup.pool.get().expect("conn");
+
+        /// Processes block `B` as earlier versions did: memos as decrypted, and history built from them.
+        fn process_as_before(
+            conn: &mut rusqlite::Connection,
+            account_id: i64,
+            key_manager: &KeyManager,
+            inputs: &[FixedHash],
+            outputs: &[TransactionOutput],
+        ) {
             let result = minotari_scanning::BlockScanResult {
                 height: B,
                 block_hash: FixedHash::try_from(block_hash(B)).expect("hash"),
-                wallet_outputs: block
-                    .outputs
+                wallet_outputs: outputs
                     .iter()
                     .map(|output| {
-                        let output = recovered_with_raw_memo(&block.key_manager, output.clone());
+                        let output = recovered_with_raw_memo(key_manager, output.clone());
                         (output.output_hash(), output, 0)
                     })
                     .collect(),
-                inputs: block.inputs.clone(),
+                inputs: inputs.to_vec(),
                 mined_timestamp: 1_700_000_000,
             };
             let tx = conn.transaction().expect("tx");
-            let mut processor = BlockProcessor::new(
-                vec![(block.setup.account_id, block.key_manager.get_private_view_key())],
-                3,
-            );
-            processor
-                .process_block(&tx, &result, block.setup.account_id)
-                .expect("process");
+            let mut processor = BlockProcessor::new(vec![(account_id, key_manager.get_private_view_key())], 3);
+            processor.set_has_pending_outbound(true);
+            processor.process_block(&tx, &result, account_id).expect("process");
             processor.match_sends(&tx, false).expect("match");
             tx.commit().expect("commit");
-            // As an account stored before the clean-up existed
-            conn.execute(
-                "UPDATE accounts SET dh_memo_checked = 0 WHERE id = ?1",
-                [block.setup.account_id],
-            )
-            .expect("flag");
             assert_eq!(
-                get_displayed_transactions_by_payref(&conn, block.setup.account_id, &payref_b_x())
+                get_displayed_transactions_by_payref(conn, account_id, &payref_b_x())
                     .expect("lookup")
                     .len(),
                 1,
                 "earlier versions gave an entry the claimed payment reference"
             );
+        }
+
+        /// [`process_as_before`] for `block`, in an account stored before the clean-up existed.
+        fn store_as_before(block: &Block) {
+            let mut conn = block.setup.pool.get().expect("conn");
+            process_as_before(
+                &mut conn,
+                block.setup.account_id,
+                &block.key_manager,
+                &block.inputs,
+                &block.outputs,
+            );
+            conn.execute(
+                "UPDATE accounts SET dh_memo_checked = 0 WHERE id = ?1",
+                [block.setup.account_id],
+            )
+            .expect("flag");
         }
 
         fn is_checked(setup: &Setup) -> bool {
@@ -4196,30 +4287,29 @@ mod tests {
             .expect("flag")
         }
 
-        #[tokio::test]
-        async fn history_built_from_received_claims_is_deleted_and_rebuilt_once() {
-            let mut block = block_b(true).await;
-            store_as_before(&block);
+        /// Balance changes of the received output still carrying claimed details.
+        fn claimed_balance_changes(block: &Block) -> i64 {
+            let conn = block.setup.pool.get().expect("conn");
+            conn.query_row(
+                "SELECT COUNT(*) FROM balance_changes WHERE caused_by_output_id IN
+                     (SELECT id FROM outputs WHERE output_hash = ?1)
+                   AND (claimed_amount IS NOT NULL OR claimed_fee IS NOT NULL OR claimed_recipient_address IS NOT NULL)",
+                [block.outputs[1].hash().to_vec()],
+                |row| row.get(0),
+            )
+            .expect("claims")
+        }
+
+        /// Runs the clean-up and checks the state it leaves block `B` in, and that it runs once.
+        fn clean_up_block_b(block: &Block) {
             assert!(
                 entries_at_b(&block.setup)
                     .iter()
                     .any(|entry| entry.source == TransactionSource::Burn),
                 "earlier versions took the received output for a burn"
             );
-            let received = block.outputs[1].hash();
+            assert_eq!(claimed_balance_changes(block), 1);
             let mut conn = block.setup.pool.get().expect("conn");
-            let claims = |conn: &rusqlite::Connection| -> i64 {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM balance_changes WHERE caused_by_output_id IN
-                         (SELECT id FROM outputs WHERE output_hash = ?1)
-                       AND (claimed_amount IS NOT NULL OR claimed_fee IS NOT NULL
-                            OR claimed_recipient_address IS NOT NULL)",
-                    [received.to_vec()],
-                    |row| row.get(0),
-                )
-                .expect("claims")
-            };
-            assert_eq!(claims(&conn), 1);
 
             let rollback = strip_received_memo_claims(&mut conn, block.setup.account_id, &block.key_manager, None)
                 .expect("clean-up")
@@ -4229,7 +4319,7 @@ mod tests {
             let json: String = conn
                 .query_row(
                     "SELECT wallet_output_json FROM outputs WHERE output_hash = ?1",
-                    [received.to_vec()],
+                    [block.outputs[1].hash().to_vec()],
                     |row| row.get(0),
                 )
                 .expect("row");
@@ -4239,7 +4329,7 @@ mod tests {
                 .clone();
             assert!(memo.is_open());
             assert_eq!(memo.get_payment_id(), b"ref-42".to_vec());
-            assert_eq!(claims(&conn), 0);
+            assert_eq!(claimed_balance_changes(block), 0);
             assert!(entries_at_b(&block.setup).is_empty());
             assert_no_entry_has_the_claimed_payref(&block.setup);
             let tips = get_scanned_tip_blocks_by_account(&conn, block.setup.account_id).expect("tips");
@@ -4253,16 +4343,169 @@ mod tests {
                 .expect("count");
             assert_eq!(active_at_b, 0);
             assert!(is_checked(&block.setup));
-            // It runs once
             assert!(
                 strip_received_memo_claims(&mut conn, block.setup.account_id, &block.key_manager, None)
                     .expect("clean-up")
-                    .is_none()
+                    .is_none(),
+                "it runs once"
             );
-            drop(conn);
+        }
+
+        #[tokio::test]
+        async fn history_built_from_received_claims_is_deleted_and_rebuilt_once() {
+            let mut block = block_b(true).await;
+            store_as_before(&block);
+            clean_up_block_b(&block);
 
             scan(&mut block.setup).await;
             assert_send_and_receipt(&block);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+        }
+
+        #[tokio::test]
+        async fn a_database_from_migration_40_is_cleaned_up_after_upgrading() {
+            let mut block = block_b_from_migration_40().await;
+            assert!(!is_checked(&block.setup), "an existing account is left to the clean-up");
+            clean_up_block_b(&block);
+
+            scan(&mut block.setup).await;
+            assert_send_and_receipt(&block);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+        }
+
+        #[tokio::test]
+        async fn a_rollback_below_the_block_before_the_clean_up_still_rebuilds_its_history() {
+            // As `minotari rescan --from`, or a reorg, before the first scan with the clean-up
+            let mut block = block_b(true).await;
+            store_as_before(&block);
+            {
+                let mut conn = block.setup.pool.get().expect("conn");
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .expect("tx");
+                reorg::rollback_from_height(&tx, block.setup.account_id, 1501, None).expect("rollback");
+                tx.commit().expect("commit");
+                assert!(
+                    get_transaction_id_by_historical_payref(&conn, block.setup.account_id, &payref_b_x())
+                        .expect("lookup")
+                        .is_some(),
+                    "the rollback kept the claimed payment reference as history"
+                );
+            }
+
+            scan(&mut block.setup).await;
+
+            assert_send_and_receipt(&block);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+            assert!(is_checked(&block.setup));
+        }
+
+        /// Records a send of this wallet spending `block`'s inputs with its change, with the pending entry
+        /// `TransactionManager` records for it, and returns its id.
+        fn record_own_send(block: &Block) -> TxId {
+            let conn = block.setup.pool.get().expect("conn");
+            let account_id = block.setup.account_id;
+            let binding = IdempotencyBinding::new(
+                Some("send-77".to_string()),
+                IdempotencyOperation::SendTransaction,
+                RequestFingerprint::new(IdempotencyOperation::SendTransaction),
+            );
+            let request_id = crate::db::create_pending_transaction(
+                &conn,
+                "send-77",
+                &binding,
+                account_id,
+                true,
+                MicroMinotari(0),
+                MicroMinotari(0),
+                MicroMinotari(0),
+                chrono::Utc::now() + chrono::Duration::hours(1),
+            )
+            .expect("pending transaction");
+            let mut spent = Vec::new();
+            let mut entry_inputs = Vec::new();
+            for hash in &block.inputs {
+                let (row, value): (i64, i64) = conn
+                    .query_row(
+                        "SELECT id, value FROM outputs WHERE output_hash = ?1",
+                        [hash.to_vec()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .expect("input row");
+                crate::db::lock_output(&conn, row, &request_id, chrono::Utc::now()).expect("lock");
+                spent.push(
+                    tari_transaction_components::transaction_components::TransactionInput::new_with_output_hash(
+                        *hash,
+                        tari_script::ExecutionStack::default(),
+                        tari_common_types::types::ComAndPubSignature::default(),
+                    ),
+                );
+                entry_inputs.push(crate::transactions::TransactionInput {
+                    output_hash: *hash,
+                    amount: MicroMinotari(value.cast_unsigned()),
+                    matched_output_id: row,
+                    mined_in_block_hash: FixedHash::zero(),
+                });
+            }
+            let transaction = Transaction::new(
+                spent,
+                Vec::new(),
+                Vec::new(),
+                PrivateKey::default(),
+                PrivateKey::default(),
+            );
+            let tx_id = TxId::from(77u64);
+            crate::db::create_completed_transaction(
+                &conn,
+                account_id,
+                &request_id,
+                &[],
+                &serde_json::to_vec(&transaction).expect("serialize"),
+                None,
+                tx_id,
+            )
+            .expect("completed");
+            crate::db::mark_completed_transaction_as_broadcasted(&conn, tx_id, 1).expect("broadcast");
+            let mut entry = mined_pending_send(account_id, 0);
+            entry.id = tx_id;
+            entry.details.inputs = entry_inputs;
+            entry.details.outputs = vec![crate::transactions::TransactionOutput {
+                hash: block.outputs[0].hash(),
+                amount: MicroMinotari(89_000),
+                status: OutputStatus::Unspent,
+                mined_in_block_height: 0,
+                mined_in_block_hash: FixedHash::zero(),
+                output_type: tari_transaction_components::transaction_components::OutputType::Standard,
+                is_change: true,
+            }];
+            insert_displayed_transaction(&conn, &entry).expect("displayed");
+            tx_id
+        }
+
+        #[tokio::test]
+        async fn the_entry_of_an_own_send_in_the_block_is_kept_and_matched_again() {
+            let mut block = block_b(true).await;
+            let own_send = record_own_send(&block);
+            store_as_before(&block);
+            let entries = entries_at_b(&block.setup);
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.id == own_send && entry.details.inputs.len() == 2)
+            );
+
+            scan(&mut block.setup).await;
+
+            let send = assert_send_and_receipt(&block);
+            assert_eq!(send.id, own_send);
+            assert!(
+                !matches!(
+                    send.status,
+                    TransactionDisplayStatus::Reorganized | TransactionDisplayStatus::Pending
+                ),
+                "{:?}",
+                send.status
+            );
             assert_no_entry_has_the_claimed_payref(&block.setup);
         }
 

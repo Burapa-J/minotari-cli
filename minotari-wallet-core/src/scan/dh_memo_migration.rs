@@ -67,9 +67,10 @@ fn completed_transaction_ids(conn: &Connection, account_id: i64) -> WalletDbResu
 /// view key, deletes the history built from them, and rolls the account back to the lowest block still holding one,
 /// all in one transaction, once per account. Returns that rollback, to be reported after the commit.
 ///
-/// The history deleted is every entry in those blocks except the wallet's own sends (whose id is a completed
-/// transaction's), which the rescan matches as usual, and any entry listing a stripped output. A rollback alone would
-/// keep the entries for the rescan to reuse, claimed details and all.
+/// The history deleted is every entry in the blocks the next scan reads again with such an output (those it is
+/// rolled back to, and those an earlier rollback left above the highest scanned tip) except the wallet's own sends
+/// (whose id is a completed transaction's), which the rescan matches as usual, and any entry listing a stripped
+/// output. A rollback alone would keep the entries for the rescan to reuse, claimed details and all.
 pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
     conn: &mut Connection,
     account_id: i64,
@@ -86,7 +87,13 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
         return Ok(None);
     }
 
+    // Rows an earlier rollback removed at or above this height are found again by the next scan; ones below it are
+    // in blocks already scanned again, whose history is no longer theirs
+    let resume_height =
+        db::get_latest_scanned_tip_block_by_account(&tx, account_id)?.map_or(0, |tip| tip.height.saturating_add(1));
     let mut stripped = HashSet::new();
+    // Heights of active rows, which the rollback reads again, and of all rows whose block is read again
+    let mut active_heights = BTreeSet::new();
     let mut heights = BTreeSet::new();
     let mut last_id = 0i64;
     loop {
@@ -126,41 +133,45 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
                 named_params! { ":id": row.id },
             )?;
             stripped.insert(output.output_hash());
+            #[allow(clippy::cast_sign_loss)]
+            let height = row.mined_in_block_height as u64;
             if row.active {
-                #[allow(clippy::cast_sign_loss)]
-                heights.insert(row.mined_in_block_height as u64);
+                active_heights.insert(height);
+            }
+            if row.active || height >= resume_height {
+                heights.insert(height);
             }
         }
     }
 
     let mut deleted_entries = 0usize;
     let mut deleted_history = 0usize;
-    let rollback = match heights.first() {
-        None => None,
-        Some(&from_height) => {
-            let own_sends = completed_transaction_ids(&tx, account_id)?;
-            for entry in db::get_displayed_transactions_by_account(&tx, account_id)? {
-                let built_in_block = heights.contains(&entry.blockchain.block_height) && !own_sends.contains(&entry.id);
-                if !built_in_block && !entry.details.outputs.iter().any(|o| stripped.contains(&o.hash)) {
-                    continue;
-                }
-                // Before the rollback, which would keep the entries' payment references as history
-                deleted_entries = deleted_entries.saturating_add(tx.execute(
-                    "DELETE FROM displayed_transactions WHERE account_id = :account_id AND id = :id",
-                    named_params! { ":account_id": account_id, ":id": entry.id.to_string() },
-                )?);
-                deleted_history = deleted_history.saturating_add(tx.execute(
-                    "DELETE FROM payref_history WHERE account_id = :account_id AND transaction_id = :id",
-                    named_params! { ":account_id": account_id, ":id": entry.id.as_i64_wrapped() },
-                )?);
+    if !heights.is_empty() {
+        let own_sends = completed_transaction_ids(&tx, account_id)?;
+        for entry in db::get_displayed_transactions_by_account(&tx, account_id)? {
+            let built_in_block = heights.contains(&entry.blockchain.block_height) && !own_sends.contains(&entry.id);
+            if !built_in_block && !entry.details.outputs.iter().any(|o| stripped.contains(&o.hash)) {
+                continue;
             }
-            Some(reorg::rollback_from_height(
-                &tx,
-                account_id,
-                from_height,
-                webhook_config,
-            )?)
-        },
+            // Before the rollback, which would keep the entries' payment references as history
+            deleted_entries = deleted_entries.saturating_add(tx.execute(
+                "DELETE FROM displayed_transactions WHERE account_id = :account_id AND id = :id",
+                named_params! { ":account_id": account_id, ":id": entry.id.to_string() },
+            )?);
+            deleted_history = deleted_history.saturating_add(tx.execute(
+                "DELETE FROM payref_history WHERE account_id = :account_id AND transaction_id = :id",
+                named_params! { ":account_id": account_id, ":id": entry.id.as_i64_wrapped() },
+            )?);
+        }
+    }
+    let rollback = match active_heights.first() {
+        Some(&from_height) => Some(reorg::rollback_from_height(
+            &tx,
+            account_id,
+            from_height,
+            webhook_config,
+        )?),
+        None => None,
     };
 
     tx.execute(
@@ -175,7 +186,8 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
             stripped_outputs = stripped.len(),
             deleted_entries = deleted_entries,
             deleted_reference_history = deleted_history,
-            rewound_to:? = heights.first();
+            rebuilt_heights:? = heights,
+            rewound_to:? = active_heights.first();
             "Received memo check: stripped transaction details from received outputs and rewound to rebuild their history"
         );
     }
@@ -471,6 +483,40 @@ mod tests {
                 .is_none()
         );
         assert_eq!(tip_heights(&conn, account_id), vec![50]);
+        assert!(is_checked(&conn, account_id));
+    }
+
+    #[test]
+    fn rolled_back_rows_only_clear_the_blocks_the_next_scan_reads_again() {
+        let (_temp, pool, account_id, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        // Rolled back earlier: one in a block scanned again since (below the tip at 100), one above it
+        let (below, _) = store(&conn, account_id, &key_manager, false, 40);
+        let (above, _) = store(&conn, account_id, &key_manager, false, 150);
+        conn.execute(
+            "UPDATE outputs SET deleted_at = CURRENT_TIMESTAMP WHERE id IN (?1, ?2)",
+            [below, above],
+        )
+        .unwrap();
+        insert_entry(&conn, account_id, TxId::from(4u64), 40, &[]);
+        insert_entry(&conn, account_id, TxId::from(5u64), 150, &[]);
+
+        assert!(
+            strip_received_memo_claims(&mut conn, account_id, &key_manager, None)
+                .unwrap()
+                .is_none(),
+            "nothing to roll back"
+        );
+
+        for row in [below, above] {
+            let memo = serde_json::from_str::<WalletOutput>(&json_of(&conn, row)).unwrap();
+            assert!(!memo.payment_id().is_transaction_info());
+        }
+        assert_eq!(
+            entry_ids(&conn, account_id),
+            vec![(TxId::from(4u64), TransactionDisplayStatus::Pending)]
+        );
+        assert_eq!(tip_heights(&conn, account_id), vec![50, 100]);
         assert!(is_checked(&conn, account_id));
     }
 

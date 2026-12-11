@@ -173,6 +173,12 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::from_directory(&MIGRATIONS_DIR).expect("Failed to load migrations from embedded directory")
 });
 
+/// Brings `conn` to migration `version`, to build a database as an earlier release left it.
+#[cfg(test)]
+pub(crate) fn migrate_to_version(conn: &mut Connection, version: usize) -> WalletDbResult<()> {
+    Ok(MIGRATIONS.to_version(conn, version)?)
+}
+
 /// Initializes the SQLite database and runs migrations.
 ///
 /// This function:
