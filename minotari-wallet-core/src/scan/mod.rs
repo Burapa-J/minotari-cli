@@ -168,6 +168,7 @@ pub mod types;
 mod builder;
 mod config;
 mod coordinator;
+mod dh_memo_migration;
 mod exclusive_spend_migration;
 mod scanner_state_manager;
 

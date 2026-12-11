@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tari_script::{Opcode, TariScript};
 use tari_transaction_components::{
     key_manager::{RecoveryProvenance, TransactionKeyManagerInterface, error::KeyManagerError},
-    transaction_components::{OutputType, WalletOutput, covenants::Covenant},
+    transaction_components::{MemoField, OutputType, WalletOutput, covenants::Covenant, memo_field::TxType},
 };
 use thiserror::Error;
 
@@ -26,6 +26,20 @@ impl From<RecoveryProvenance> for SpendProvenance {
             RecoveryProvenance::DiffieHellman => Self::DiffieHellman,
         }
     }
+}
+
+/// The memo to keep for an output opened with `provenance`. The transaction details of a `TransactionInfo` memo
+/// (amount, fee, type, recipient, sent output hashes) are the wallet's own record only when it wrote the memo; on an
+/// output anyone who knows the address could send they are the sender's claims, so only the payment id bytes are kept.
+pub fn memo_for_provenance(memo: MemoField, provenance: SpendProvenance) -> MemoField {
+    if provenance != SpendProvenance::DiffieHellman || !memo.is_transaction_info() {
+        return memo;
+    }
+    let payment_id = memo.get_payment_id();
+    if payment_id.is_empty() {
+        return MemoField::new_empty();
+    }
+    MemoField::new_open(payment_id, TxType::PaymentToOther).unwrap_or_else(|_| MemoField::new_empty())
 }
 
 /// Why an output is not spendable by this wallet alone.
@@ -235,6 +249,66 @@ mod test {
         }
         let legacy_stealth = script!(PushPubKey(Box::default()) Drop PushPubKey(Box::default())).unwrap();
         assert!(exclusively_spendable(OutputType::Standard, &legacy_stealth, &empty, dh).is_ok());
+    }
+
+    #[test]
+    fn only_the_transaction_details_of_a_received_memo_are_dropped() {
+        use tari_common_types::{tari_address::TariAddress, types::FixedHash};
+        use tari_transaction_components::MicroMinotari;
+
+        let transaction_info = |payment_id: &[u8]| {
+            MemoField::new_transaction_info(
+                TariAddress::default(),
+                MicroMinotari(60_000),
+                MicroMinotari(5),
+                true,
+                TxType::Burn,
+                vec![FixedHash::from([7u8; 32])],
+                payment_id.to_vec(),
+            )
+            .unwrap()
+        };
+        let memos = [
+            MemoField::new_empty(),
+            MemoField::new_open(b"note".to_vec(), TxType::PaymentToSelf).unwrap(),
+            MemoField::new_address_and_data(
+                TariAddress::default(),
+                MicroMinotari(5),
+                true,
+                TxType::PaymentToOther,
+                b"note".to_vec(),
+            )
+            .unwrap(),
+            transaction_info(b"note"),
+            transaction_info(b""),
+            MemoField::new_raw(vec![1, 2, 3]).unwrap(),
+            MemoField::new_u256(42u64.into()),
+        ];
+        for provenance in [
+            SpendProvenance::OwnViewKey,
+            SpendProvenance::DiffieHellman,
+            SpendProvenance::UserImport,
+        ] {
+            for memo in &memos {
+                let kept = memo_for_provenance(memo.clone(), provenance);
+                assert_eq!(
+                    memo_for_provenance(kept.clone(), provenance),
+                    kept,
+                    "{provenance:?} {memo}"
+                );
+                if provenance != SpendProvenance::DiffieHellman || !memo.is_transaction_info() {
+                    assert_eq!(&kept, memo, "{provenance:?} {memo}");
+                    continue;
+                }
+                assert_eq!(kept.get_payment_id(), memo.get_payment_id());
+                assert!(!kept.is_transaction_info());
+                assert_eq!(kept.get_sent_hashes(), None);
+                assert_eq!(kept.get_amount(), None);
+                assert_eq!(kept.get_fee(), None);
+                assert_eq!(kept.get_type(), TxType::PaymentToOther);
+            }
+        }
+        assert!(memo_for_provenance(transaction_info(b""), SpendProvenance::DiffieHellman).is_empty());
     }
 
     #[test]

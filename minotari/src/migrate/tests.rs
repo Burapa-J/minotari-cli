@@ -72,6 +72,17 @@ fn migration_creates_account_with_seed_words_recovered_from_source() {
         )
         .expect("count query");
     assert_eq!(count, 1, "exactly one account named 'imported' should exist");
+    let dh_memo_checked: bool = conn
+        .query_row(
+            "SELECT dh_memo_checked FROM accounts WHERE friendly_name = 'imported'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("flag query");
+    assert!(
+        dh_memo_checked,
+        "a migrated account has no scan-built history to rebuild"
+    );
 }
 
 #[test]

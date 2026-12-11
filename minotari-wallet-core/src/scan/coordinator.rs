@@ -238,6 +238,33 @@ impl ScanCoordinator {
             &key_manager,
             self.webhook_config.as_ref(),
         )?;
+        if let Some(info) = super::dh_memo_migration::strip_received_memo_claims(
+            conn,
+            account.id,
+            &key_manager,
+            self.webhook_config.clone(),
+        )
+        .map_err(ScanError::Fatal)?
+        {
+            // Reported at once, as the rollback is committed; the scan resumes above the highest tip left, unless the
+            // reorg check below finds a fork under it and reports that too
+            let resume_height = db::get_latest_scanned_tip_block_by_account(conn, account.id)?
+                .map_or(0, |tip| tip.height.saturating_add(1));
+            let reported = self
+                .report_rollback(
+                    &account,
+                    info,
+                    resume_height,
+                    scanning_offset,
+                    wallet_client,
+                    scanner,
+                    cancel,
+                )
+                .await?;
+            if reported.is_none() {
+                return Ok(None);
+            }
+        }
         let reorg_result = unless_cancelled(
             cancel,
             reorg::handle_reorgs(scanner, conn, account.id, self.webhook_config.clone()),
@@ -3922,5 +3949,338 @@ mod tests {
             .filter(|e| matches!(e, ProcessingEvent::ReorgDetected(_)))
             .count();
         assert_eq!(reorgs, MAX_REWINDS_WITHOUT_PROGRESS as usize + 2);
+    }
+
+    /// Memos of outputs paid to the wallet: the transaction details in one are claims by whoever sent it.
+    mod received_memo_claims {
+        #![allow(clippy::indexing_slicing)]
+        use super::*;
+        use crate::db::{
+            get_completed_transaction_by_payref, get_displayed_transactions_by_payref,
+            get_displayed_transactions_from_height, get_transaction_id_by_historical_payref,
+        };
+        use crate::scan::block_processor::BlockProcessor;
+        use crate::scan::dh_memo_migration::{output_with_memo, recovered_with_raw_memo, strip_received_memo_claims};
+        use crate::transactions::TransactionDirection;
+        use tari_common_types::payment_reference::generate_payment_reference;
+        use tari_common_types::tari_address::TariAddress;
+        use tari_transaction_components::transaction_components::WalletOutput;
+        use tari_transaction_components::transaction_components::{MemoField, memo_field::TxType};
+        use tari_utilities::hex::Hex;
+
+        /// The block the tests are about, the mock chain's tip.
+        const B: u64 = 1505;
+
+        /// The output hash a claim says was sent.
+        fn sent_hash() -> FixedHash {
+            FixedHash::from([0x58; 32])
+        }
+
+        fn claim(amount: u64, fee: u64, tx_type: TxType, sent: Vec<FixedHash>, payment_id: &[u8]) -> MemoField {
+            MemoField::new_transaction_info(
+                TariAddress::default(),
+                amount.into(),
+                fee.into(),
+                false,
+                tx_type,
+                sent,
+                payment_id.to_vec(),
+            )
+            .expect("memo")
+        }
+
+        /// Stores an output of the wallet mined at 1400 and returns its hash.
+        fn store_spendable(
+            conn: &rusqlite::Connection,
+            account_id: i64,
+            key_manager: &KeyManager,
+            value: u64,
+        ) -> FixedHash {
+            let output = create_wallet_output_with_data(
+                push_pubkey_script(&key_manager.get_spend_key().pub_key),
+                OutputFeatures::default(),
+                &TestParams::new(key_manager),
+                MicroMinotari(value),
+                key_manager,
+            )
+            .expect("wallet output");
+            crate::db::insert_output(
+                conn,
+                account_id,
+                &key_manager.get_private_view_key(),
+                &output.output_hash(),
+                &output,
+                1400,
+                &FixedHash::from([1u8; 32]),
+                1_700_000_000,
+                None,
+                None,
+                FixedHash::zero(),
+                false,
+            )
+            .expect("stored output");
+            output.output_hash()
+        }
+
+        struct Block {
+            setup: Setup,
+            key_manager: KeyManager,
+            inputs: Vec<FixedHash>,
+            outputs: Vec<TransactionOutput>,
+        }
+
+        /// A wallet scanned to 1500 holding 60_000 and 40_000, on a chain whose tip `B` spends both (`with_spend`)
+        /// with no pending entry for the send, holding its change of 89_000 whose memo says 100_000 left the wallet,
+        /// and a 1 uT output from anyone whose memo claims a 60_000 burn that sent `sent_hash()`. Outputs are in that
+        /// order, the change only `with_spend`.
+        async fn block_b(with_spend: bool) -> Block {
+            let chain = MockChain::new(B);
+            let tip_utxos = chain.tip_utxos.clone();
+            let setup = setup_chain(1500, chain, 1_000).await;
+            let key_manager = account(&setup.pool).get_key_manager("password").expect("key manager");
+            let conn = setup.pool.get().expect("conn");
+            let mut inputs = Vec::new();
+            let mut outputs = Vec::new();
+            if with_spend {
+                inputs.push(store_spendable(&conn, setup.account_id, &key_manager, 60_000));
+                inputs.push(store_spendable(&conn, setup.account_id, &key_manager, 40_000));
+                let change_memo = claim(10_000, 1_000, TxType::PaymentToOther, Vec::new(), b"");
+                outputs.push(output_with_memo(&key_manager, 89_000, change_memo, true));
+            }
+            let claimed = claim(59_999, 0, TxType::Burn, vec![sent_hash()], b"ref-42");
+            outputs.push(output_with_memo(&key_manager, 1, claimed, false));
+            *tip_utxos.lock().expect("tip utxos") = (outputs.clone(), inputs.iter().map(|h| h.to_vec()).collect());
+            drop(conn);
+            Block {
+                setup,
+                key_manager,
+                inputs,
+                outputs,
+            }
+        }
+
+        async fn scan(setup: &mut Setup) {
+            setup
+                .coordinator
+                .run(vec![account(&setup.pool)], "password", ScanMode::Full, 0, None)
+                .await
+                .expect("scan");
+        }
+
+        fn entries_at_b(setup: &Setup) -> Vec<DisplayedTransaction> {
+            let conn = setup.pool.get().expect("conn");
+            get_displayed_transactions_from_height(&conn, setup.account_id, B)
+                .expect("entries")
+                .into_iter()
+                .filter(|entry| entry.blockchain.block_height == B)
+                .collect()
+        }
+
+        fn payref_b_x() -> String {
+            let block = FixedHash::try_from(block_hash(B)).expect("hash");
+            generate_payment_reference(&block, &sent_hash()).to_hex()
+        }
+
+        fn assert_no_entry_has_the_claimed_payref(setup: &Setup) {
+            let conn = setup.pool.get().expect("conn");
+            let payref = payref_b_x();
+            assert!(
+                get_displayed_transactions_by_payref(&conn, setup.account_id, &payref)
+                    .expect("lookup")
+                    .is_empty()
+            );
+            assert!(
+                get_completed_transaction_by_payref(&conn, setup.account_id, &payref)
+                    .expect("lookup")
+                    .is_none()
+            );
+            assert!(
+                get_transaction_id_by_historical_payref(&conn, setup.account_id, &payref)
+                    .expect("lookup")
+                    .is_none()
+            );
+        }
+
+        /// The received 1 uT output is a plain receipt without payment references.
+        fn assert_plain_receipt(entry: &DisplayedTransaction, output: &TransactionOutput) {
+            assert_eq!(entry.direction, TransactionDirection::Incoming);
+            assert_eq!(entry.details.outputs.len(), 1);
+            assert_eq!(entry.details.outputs[0].hash, output.hash());
+            assert!(entry.details.sent_payrefs.is_empty());
+            assert!(entry.details.inputs.is_empty());
+        }
+
+        /// One send of both inputs with its change, and the received output as a plain receipt.
+        fn assert_send_and_receipt(block: &Block) {
+            let mut entries = entries_at_b(&block.setup);
+            entries.sort_by_key(|entry| entry.details.inputs.is_empty());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            let send = &entries[0];
+            assert_eq!(send.direction, TransactionDirection::Outgoing);
+            let mut spent: Vec<_> = send.details.inputs.iter().map(|i| i.output_hash).collect();
+            spent.sort();
+            let mut inputs = block.inputs.clone();
+            inputs.sort();
+            assert_eq!(spent, inputs);
+            let change: Vec<_> = send.details.outputs.iter().map(|o| o.hash).collect();
+            assert_eq!(change, vec![block.outputs[0].hash()]);
+            assert_plain_receipt(&entries[1], &block.outputs[1]);
+        }
+
+        #[tokio::test]
+        async fn a_received_output_claiming_to_be_change_does_not_take_the_wallets_inputs() {
+            let mut block = block_b(true).await;
+            scan(&mut block.setup).await;
+            assert_send_and_receipt(&block);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+        }
+
+        #[tokio::test]
+        async fn a_received_output_claiming_sent_outputs_gives_no_payment_reference() {
+            let mut block = block_b(false).await;
+            scan(&mut block.setup).await;
+            let entries = entries_at_b(&block.setup);
+            assert_eq!(entries.len(), 1);
+            assert_plain_receipt(&entries[0], &block.outputs[0]);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+        }
+        /// Stores block `B` as earlier versions did: memos as decrypted, and history built from them.
+        fn store_as_before(block: &Block) {
+            let mut conn = block.setup.pool.get().expect("conn");
+            let result = minotari_scanning::BlockScanResult {
+                height: B,
+                block_hash: FixedHash::try_from(block_hash(B)).expect("hash"),
+                wallet_outputs: block
+                    .outputs
+                    .iter()
+                    .map(|output| {
+                        let output = recovered_with_raw_memo(&block.key_manager, output.clone());
+                        (output.output_hash(), output, 0)
+                    })
+                    .collect(),
+                inputs: block.inputs.clone(),
+                mined_timestamp: 1_700_000_000,
+            };
+            let tx = conn.transaction().expect("tx");
+            let mut processor = BlockProcessor::new(
+                vec![(block.setup.account_id, block.key_manager.get_private_view_key())],
+                3,
+            );
+            processor
+                .process_block(&tx, &result, block.setup.account_id)
+                .expect("process");
+            processor.match_sends(&tx, false).expect("match");
+            tx.commit().expect("commit");
+            // As an account stored before the clean-up existed
+            conn.execute(
+                "UPDATE accounts SET dh_memo_checked = 0 WHERE id = ?1",
+                [block.setup.account_id],
+            )
+            .expect("flag");
+            assert_eq!(
+                get_displayed_transactions_by_payref(&conn, block.setup.account_id, &payref_b_x())
+                    .expect("lookup")
+                    .len(),
+                1,
+                "earlier versions gave an entry the claimed payment reference"
+            );
+        }
+
+        fn is_checked(setup: &Setup) -> bool {
+            let conn = setup.pool.get().expect("conn");
+            conn.query_row(
+                "SELECT dh_memo_checked FROM accounts WHERE id = ?1",
+                [setup.account_id],
+                |row| row.get(0),
+            )
+            .expect("flag")
+        }
+
+        #[tokio::test]
+        async fn history_built_from_received_claims_is_deleted_and_rebuilt_once() {
+            let mut block = block_b(true).await;
+            store_as_before(&block);
+            assert!(
+                entries_at_b(&block.setup)
+                    .iter()
+                    .any(|entry| entry.source == TransactionSource::Burn),
+                "earlier versions took the received output for a burn"
+            );
+            let received = block.outputs[1].hash();
+            let mut conn = block.setup.pool.get().expect("conn");
+            let claims = |conn: &rusqlite::Connection| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM balance_changes WHERE caused_by_output_id IN
+                         (SELECT id FROM outputs WHERE output_hash = ?1)
+                       AND (claimed_amount IS NOT NULL OR claimed_fee IS NOT NULL
+                            OR claimed_recipient_address IS NOT NULL)",
+                    [received.to_vec()],
+                    |row| row.get(0),
+                )
+                .expect("claims")
+            };
+            assert_eq!(claims(&conn), 1);
+
+            let rollback = strip_received_memo_claims(&mut conn, block.setup.account_id, &block.key_manager, None)
+                .expect("clean-up")
+                .expect("rolled back");
+
+            assert_eq!(rollback.rolled_back_from_height, B);
+            let json: String = conn
+                .query_row(
+                    "SELECT wallet_output_json FROM outputs WHERE output_hash = ?1",
+                    [received.to_vec()],
+                    |row| row.get(0),
+                )
+                .expect("row");
+            let memo = serde_json::from_str::<WalletOutput>(&json)
+                .expect("output")
+                .payment_id()
+                .clone();
+            assert!(memo.is_open());
+            assert_eq!(memo.get_payment_id(), b"ref-42".to_vec());
+            assert_eq!(claims(&conn), 0);
+            assert!(entries_at_b(&block.setup).is_empty());
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+            let tips = get_scanned_tip_blocks_by_account(&conn, block.setup.account_id).expect("tips");
+            assert!(tips.iter().all(|tip| tip.height < B));
+            let active_at_b: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM outputs WHERE mined_in_block_height >= ?1 AND deleted_at IS NULL",
+                    [B.cast_signed()],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(active_at_b, 0);
+            assert!(is_checked(&block.setup));
+            // It runs once
+            assert!(
+                strip_received_memo_claims(&mut conn, block.setup.account_id, &block.key_manager, None)
+                    .expect("clean-up")
+                    .is_none()
+            );
+            drop(conn);
+
+            scan(&mut block.setup).await;
+            assert_send_and_receipt(&block);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+        }
+
+        #[tokio::test]
+        async fn a_scan_first_rebuilds_history_built_from_received_claims() {
+            let mut block = block_b(false).await;
+            store_as_before(&block);
+
+            scan(&mut block.setup).await;
+
+            let entries = entries_at_b(&block.setup);
+            assert_eq!(entries.len(), 1);
+            assert_plain_receipt(&entries[0], &block.outputs[0]);
+            assert_no_entry_has_the_claimed_payref(&block.setup);
+            assert!(is_checked(&block.setup));
+            let events = drain(&mut block.setup.events);
+            let reorg = first_reorg(&events);
+            assert_eq!((reorg.reorg_from_height, reorg.new_height), (B, 1501));
+        }
     }
 }

@@ -80,7 +80,8 @@ pub fn create_account(
             cipher_nonce,
             salt,
             birthday,
-            exclusive_spend_checked
+            exclusive_spend_checked,
+            dh_memo_checked
         )
         VALUES (
             :name,
@@ -89,6 +90,7 @@ pub fn create_account(
             :nonce,
             :salt,
             :birthday,
+            1,
             1
         )
         "#,

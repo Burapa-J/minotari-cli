@@ -13,7 +13,7 @@ use std::{sync::RwLock, time::Duration};
 use crate::{
     BlockHeaderInfo,
     errors::{WalletError, WalletResult},
-    exclusive_spend::exclusively_spendable,
+    exclusive_spend::{SpendProvenance, exclusively_spendable, memo_for_provenance},
     scanning::{
         BlockScanResult, InProgressScan, ScanConfig, TipInfo, interface::BlockchainScanner, validate_mined_timestamp,
     },
@@ -223,16 +223,18 @@ where
                 &output.encrypted_data,
                 &output.sender_offset_public_key,
             )? {
+                let provenance = SpendProvenance::from(provenance);
                 if exclusively_spendable(
                     output.features.output_type,
                     &output.script,
                     &output.covenant,
-                    provenance.into(),
+                    provenance,
                 )
                 .is_err()
                 {
                     return Ok(None);
                 }
+                let memo = memo_for_provenance(memo, provenance);
                 return WalletOutput::new_imported(value, commitment_mask, memo, output.clone(), key_manager)
                     .map_or_else(|_| Ok(None), |wallet_output| Ok(Some((wallet_output, index))));
             }
@@ -921,6 +923,7 @@ mod tests {
     mod recoverable_output {
         use std::time::Duration;
 
+        use tari_common_types::{tari_address::TariAddress, types::FixedHash};
         use tari_script::{TariScript, push_pubkey_script, script};
         use tari_transaction_components::{
             MicroMinotari, covenant,
@@ -928,7 +931,7 @@ mod tests {
             test_helpers::{TestParams, create_wallet_output_with_data},
             transaction_components::{
                 EncryptedData, MemoField, OutputFeatures, OutputType, TransactionOutput, covenants::Covenant,
-                one_sided::public_key_to_output_encryption_key,
+                memo_field::TxType, one_sided::public_key_to_output_encryption_key,
             },
         };
         use tonic::transport::Channel;
@@ -954,6 +957,7 @@ mod tests {
             output_type: OutputType,
             script: TariScript,
             covenant: Covenant,
+            memo: MemoField,
         ) -> TransactionOutput {
             let value = MicroMinotari(10_000);
             let wallet_output = create_wallet_output_with_data(
@@ -978,7 +982,7 @@ mod tests {
                 &output.commitment,
                 value,
                 &mask,
-                MemoField::new_empty(),
+                memo,
             )
             .unwrap();
             TransactionOutput {
@@ -999,20 +1003,34 @@ mod tests {
             let key_manager = KeyManager::new_random().unwrap();
             let to_spend_key = || push_pubkey_script(&key_manager.get_spend_key().pub_key);
             let outputs = [
-                received(&key_manager, OutputType::Standard, to_spend_key(), Covenant::default()),
+                received(
+                    &key_manager,
+                    OutputType::Standard,
+                    to_spend_key(),
+                    Covenant::default(),
+                    MemoField::new_empty(),
+                ),
                 // The sender of a Nop output knows its mask and can spend it back
                 received(
                     &key_manager,
                     OutputType::Standard,
                     script!(Nop).unwrap(),
                     Covenant::default(),
+                    MemoField::new_empty(),
                 ),
-                received(&key_manager, OutputType::Burn, to_spend_key(), Covenant::default()),
+                received(
+                    &key_manager,
+                    OutputType::Burn,
+                    to_spend_key(),
+                    Covenant::default(),
+                    MemoField::new_empty(),
+                ),
                 received(
                     &key_manager,
                     OutputType::Standard,
                     to_spend_key(),
                     covenant!(identity()).unwrap(),
+                    MemoField::new_empty(),
                 ),
             ];
             let scanner = scanner(key_manager);
@@ -1028,6 +1046,36 @@ mod tests {
             assert!(nop.is_none());
             assert!(burn.is_none());
             assert!(with_covenant.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_received_output_keeps_only_the_payment_id_of_a_transaction_info_memo() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let claims = MemoField::new_transaction_info(
+                TariAddress::default(),
+                MicroMinotari(60_000),
+                MicroMinotari(5),
+                false,
+                TxType::Burn,
+                vec![FixedHash::from([7u8; 32])],
+                b"ref-42".to_vec(),
+            )
+            .unwrap();
+            let output = received(
+                &key_manager,
+                OutputType::Standard,
+                push_pubkey_script(&key_manager.get_spend_key().pub_key),
+                Covenant::default(),
+                claims,
+            );
+            let (wallet_output, _) = scanner(key_manager)
+                .scan_for_recoverable_output(&output)
+                .unwrap()
+                .expect("recovered");
+            let memo = wallet_output.payment_id();
+            assert!(!memo.is_transaction_info());
+            assert!(memo.get_sent_hashes().is_none() && memo.get_amount().is_none() && memo.get_fee().is_none());
+            assert_eq!(memo.get_payment_id(), b"ref-42".to_vec());
         }
     }
 }

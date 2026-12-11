@@ -253,9 +253,10 @@ fn migrate_in_transaction(
         )
         .context("Failed to look up newly-created account id")?;
     // The outputs are checked below as they are taken on, so the one-time check of stored outputs must not run again
-    // and undo the exception for imported ones
+    // and undo the exception for imported ones. The history comes from the console's transactions, not from memos, so
+    // there is none to rebuild.
     tx.execute(
-        "UPDATE accounts SET exclusive_spend_checked = 1 WHERE id = ?1",
+        "UPDATE accounts SET exclusive_spend_checked = 1, dh_memo_checked = 1 WHERE id = ?1",
         [account_id],
     )
     .context("Failed to mark the migrated account's outputs as checked")?;
