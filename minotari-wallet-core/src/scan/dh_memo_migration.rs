@@ -24,7 +24,7 @@ use super::{
     reorg::{self, ReorgInformation},
 };
 use crate::{
-    db::{self, WalletDbResult},
+    db::{self, AccountRow, WalletDbResult},
     webhooks::WebhookTriggerConfig,
 };
 
@@ -64,6 +64,30 @@ fn completed_transaction_ids(conn: &Connection, account_id: i64) -> WalletDbResu
         .collect::<Result<_, _>>()?)
 }
 
+fn is_checked(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
+    Ok(conn.query_row(
+        "SELECT dh_memo_checked FROM accounts WHERE id = :account_id",
+        named_params! { ":account_id": account_id },
+        |row| row.get(0),
+    )?)
+}
+
+/// Runs [`strip_received_memo_claims`] for `account` unless it already ran, loading the account's keys only if it has
+/// not. For callers that serve history before any scan runs it; the caller removes the burn proof files the returned
+/// rollback invalidated.
+pub fn check_received_memos(
+    conn: &mut Connection,
+    account: &AccountRow,
+    password: &str,
+    webhook_config: Option<WebhookTriggerConfig>,
+) -> Result<Option<ReorgInformation>, anyhow::Error> {
+    if is_checked(conn, account.id)? {
+        return Ok(None);
+    }
+    let key_manager = account.get_key_manager(password)?;
+    strip_received_memo_claims(conn, account.id, &key_manager, webhook_config)
+}
+
 /// Strips the transaction details from the memos of `account_id`'s stored outputs that did not open with its own
 /// view key, deletes the history built from them, and rolls the account back to the lowest block still holding one,
 /// all in one transaction, once per account. Returns that rollback, to be reported after the commit.
@@ -79,12 +103,7 @@ pub fn strip_received_memo_claims<KM: TransactionKeyManagerInterface>(
     webhook_config: Option<WebhookTriggerConfig>,
 ) -> Result<Option<ReorgInformation>, anyhow::Error> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let checked: bool = tx.query_row(
-        "SELECT dh_memo_checked FROM accounts WHERE id = :account_id",
-        named_params! { ":account_id": account_id },
-        |row| row.get(0),
-    )?;
-    if checked {
+    if is_checked(&tx, account_id)? {
         return Ok(None);
     }
 
@@ -554,6 +573,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!((status, deleted), (OutputStatus::Invalid.to_string(), true));
+    }
+
+    #[test]
+    fn the_daemon_start_check_cleans_up_before_any_scan() {
+        let (_temp, pool, account_id, key_manager) = setup();
+        let mut conn = pool.get().unwrap();
+        let (received, received_hash) = store(&conn, account_id, &key_manager, false, 100);
+        insert_entry(&conn, account_id, TxId::from(4u64), 100, &[received_hash]);
+        db::save_payref_history(&conn, account_id, TxId::from(4u64), "claimed", None).unwrap();
+        let account = get_account_by_name(&conn, "test").unwrap().unwrap();
+
+        let rollback = check_received_memos(&mut conn, &account, "pass", None)
+            .unwrap()
+            .expect("rolled back");
+
+        assert_eq!(rollback.rolled_back_from_height, 100);
+        let memo = serde_json::from_str::<WalletOutput>(&json_of(&conn, received)).unwrap();
+        assert!(!memo.payment_id().is_transaction_info());
+        assert!(entry_ids(&conn, account_id).is_empty());
+        assert!(
+            db::get_transaction_id_by_historical_payref(&conn, account_id, "claimed")
+                .unwrap()
+                .is_none()
+        );
+        assert!(is_checked(&conn, account_id));
+        // Once checked, the account's keys are not loaded again
+        let parses = || db::WALLET_PARSES.with(|count| count.get());
+        let before = parses();
+        assert!(
+            check_received_memos(&mut conn, &account, "pass", None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(parses(), before);
     }
 
     #[test]
