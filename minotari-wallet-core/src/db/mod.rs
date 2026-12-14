@@ -173,6 +173,12 @@ static MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
     Migrations::from_directory(&MIGRATIONS_DIR).expect("Failed to load migrations from embedded directory")
 });
 
+/// Brings `conn` to migration `version`, to build a database as an earlier release left it.
+#[cfg(test)]
+pub(crate) fn migrate_to_version(conn: &mut Connection, version: usize) -> WalletDbResult<()> {
+    Ok(MIGRATIONS.to_version(conn, version)?)
+}
+
 /// Initializes the SQLite database and runs migrations.
 ///
 /// This function:
@@ -553,5 +559,25 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(legacy_json, vec![legacy_burn_json, legacy_normal_json]);
+    }
+
+    #[test]
+    fn migration_41_leaves_existing_accounts_for_the_received_memo_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("migrate.db")).unwrap();
+        MIGRATIONS.to_version(&mut conn, 40).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (friendly_name, fingerprint, encrypted_wallet, cipher_nonce, salt, birthday) \
+             VALUES ('default', x'00', x'00', x'00', x'00', 0)",
+            [],
+        )
+        .unwrap();
+
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+
+        let checked: bool = conn
+            .query_row("SELECT dh_memo_checked FROM accounts", [], |row| row.get(0))
+            .unwrap();
+        assert!(!checked);
     }
 }

@@ -34,9 +34,9 @@ fn is_checked(conn: &Connection, account_id: i64) -> WalletDbResult<bool> {
 
 /// How many stored outputs the check reads at a time.
 #[cfg(not(test))]
-const PAGE_SIZE: i64 = 500;
+pub(super) const PAGE_SIZE: i64 = 500;
 #[cfg(test)]
-const PAGE_SIZE: i64 = 2;
+pub(super) const PAGE_SIZE: i64 = 2;
 
 /// The next page of the account's outputs that could still be or become unspent, with ids above `after_id`, in id
 /// order.

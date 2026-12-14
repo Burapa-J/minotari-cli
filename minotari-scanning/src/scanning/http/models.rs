@@ -11,7 +11,7 @@ use tari_utilities::ByteArray;
 
 use crate::{
     WalletError,
-    exclusive_spend::{SpendProvenance, exclusively_spendable},
+    exclusive_spend::{SpendProvenance, exclusively_spendable, memo_for_provenance},
 };
 
 /// HTTP API tip info response - matches the actual API structure
@@ -96,7 +96,7 @@ impl IncompleteScannedOutput {
             commitment_mask_key_id,
             sender_offset_public_key: scanning_info.sender_offset_public_key.clone(),
             encrypted_data: scanning_info.encrypted_data.clone(),
-            memo,
+            memo: memo_for_provenance(memo, provenance),
             key_manager_index: index,
             provenance,
         })
@@ -124,7 +124,8 @@ impl IncompleteScannedOutput {
         match WalletOutput::new_imported(
             self.value,
             self.commitment_mask_key_id.clone(),
-            self.memo.clone(),
+            // Again here: the fields are public, so the memo may not have come through `new`
+            memo_for_provenance(self.memo.clone(), self.provenance),
             output,
             key_manager,
         ) {
@@ -163,10 +164,11 @@ impl TryFrom<MinimalUtxoSyncInfo> for ScanningOutputStruct {
 
 #[cfg(test)]
 mod test {
+    use tari_common_types::tari_address::TariAddress;
     use tari_script::{TariScript, script};
     use tari_transaction_components::{
         key_manager::KeyManager,
-        transaction_components::{OutputFeatures, OutputType},
+        transaction_components::{OutputFeatures, OutputType, memo_field::TxType},
     };
 
     use super::*;
@@ -240,5 +242,70 @@ mod test {
         let scanned = scanned(&clawback, SpendProvenance::DiffieHellman, &key_manager);
         assert!(scanned.to_wallet_output(decoy, &key_manager).unwrap().is_none());
         assert!(scanned.to_wallet_output(clawback, &key_manager).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_received_output_keeps_only_the_payment_id_of_a_transaction_info_memo() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let output = with(
+            OutputType::Standard,
+            script!(PushPubKey(Box::new(key_manager.get_spend_key().pub_key))).unwrap(),
+        );
+        let claims = MemoField::new_transaction_info(
+            TariAddress::default(),
+            MicroMinotari(60_000),
+            MicroMinotari(5),
+            false,
+            TxType::Burn,
+            vec![FixedHash::from([7u8; 32])],
+            b"ref-42".to_vec(),
+        )
+        .unwrap();
+        let summary = ScanningOutputStruct {
+            min_info: MinimalUtxoSyncInfo {
+                output_hash: output.hash().to_vec(),
+                commitment: output.commitment.to_vec(),
+                encrypted_data: output.encrypted_data.to_byte_vec(),
+                sender_offset_public_key: output.sender_offset_public_key.to_vec(),
+            },
+            commitment: output.commitment.clone(),
+            encrypted_data: output.encrypted_data.clone(),
+            sender_offset_public_key: output.sender_offset_public_key.clone(),
+        };
+        let mask = key_manager.get_random_key(None, None).unwrap().key_id;
+        let recovered = |provenance| {
+            IncompleteScannedOutput::new(
+                &summary,
+                MicroMinotari(100),
+                mask.clone(),
+                claims.clone(),
+                0,
+                provenance,
+            )
+            .unwrap()
+        };
+        let stored_memo = |scanned: IncompleteScannedOutput| {
+            scanned
+                .to_wallet_output(output.clone(), &key_manager)
+                .unwrap()
+                .unwrap()
+                .payment_id()
+                .clone()
+        };
+
+        let received = recovered(SpendProvenance::DiffieHellman);
+        assert!(!received.memo.is_transaction_info());
+        let memo = stored_memo(received);
+        assert!(memo.get_sent_hashes().is_none() && memo.get_amount().is_none() && memo.get_fee().is_none());
+        assert_eq!(memo.get_payment_id(), b"ref-42".to_vec());
+
+        // Set directly on the public field
+        let direct = IncompleteScannedOutput {
+            memo: claims.clone(),
+            ..scanned(&output, SpendProvenance::DiffieHellman, &key_manager)
+        };
+        assert_eq!(stored_memo(direct), memo);
+
+        assert_eq!(stored_memo(recovered(SpendProvenance::OwnViewKey)), claims);
     }
 }

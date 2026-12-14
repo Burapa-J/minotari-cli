@@ -8,7 +8,7 @@ use crate::models::{BalanceChange, Id, OutputStatus};
 use crate::scan::block_event_accumulator::BlockEventAccumulator;
 use crate::scan::{DetectedOutput, MemoInfo, SpentInput};
 use chrono::NaiveDateTime;
-use log::debug;
+use log::{debug, warn};
 use rusqlite::Connection;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use tari_common_types::transaction::TxId;
@@ -26,7 +26,29 @@ pub struct DisplayedTransactionProcessor {
     req_confirmations: u64,
 }
 
+/// The result of [`DisplayedTransactionProcessor::solve_back_track`].
+#[derive(Debug, Default)]
+pub struct InputSearch {
+    /// Per target, its output index and the indices of the inputs found for it (none if not matched).
+    pub solutions: Vec<(usize, Vec<usize>)>,
+    /// Search steps taken over all targets.
+    pub steps: usize,
+    /// Targets left unmatched because the search ran out of steps.
+    pub cut_off: usize,
+}
+
+/// A subset search that ran out of steps before it finished.
+#[derive(Debug)]
+struct OutOfSteps;
+
 impl DisplayedTransactionProcessor {
+    /// Search steps (visited nodes) one target's input search may take. Fixed, so every node and every rescan builds
+    /// the same history whatever the machine's speed.
+    const MAX_BACKTRACK_STEPS_PER_TARGET: usize = 100_000;
+    /// Search steps all targets of one [`Self::solve_back_track`] call may take together. That call covers one
+    /// `BlockScanResult`, so a block the node splits into several results gets this budget once per result.
+    const MAX_BACKTRACK_STEPS_PER_BLOCK: usize = 500_000;
+
     pub fn new(current_tip_height: u64, req_confirmations: u64) -> Self {
         Self {
             current_tip_height,
@@ -377,10 +399,21 @@ impl DisplayedTransactionProcessor {
             }
         }
 
-        let solutions = Self::solve_back_track(&inputs, targets.clone());
+        let target_count = targets.len();
+        let search = Self::solve_back_track(&inputs, targets);
+        if search.cut_off > 0 {
+            warn!(
+                account_id = accumulator.account_id,
+                height = accumulator.height,
+                inputs = inputs.len(),
+                targets = target_count,
+                cut_off = search.cut_off;
+                "Input matching ran out of search steps; the outputs cut off are shown as received"
+            );
+        }
         let mut used_inputs = BinaryHeap::new();
 
-        for (output_index, solution) in solutions {
+        for (output_index, solution) in search.solutions {
             // `None` once the input total overflows u64; such a solution cannot match any output.
             let mut balance = Some(MicroMinotari::from(0));
             let mut tx_inputs = Vec::new();
@@ -535,29 +568,50 @@ impl DisplayedTransactionProcessor {
     pub fn solve_back_track(
         inputs: &[(BalanceChange, SpentInput)],
         mut targets: Vec<(MicroMinotari, usize)>,
-    ) -> Vec<(usize, Vec<usize>)> {
-        let mut nums: Vec<MicroMinotari> = inputs.iter().map(|v| v.1.output.value()).collect();
+    ) -> InputSearch {
+        // In `inputs` order, so the indices found address `inputs`
+        let nums: Vec<MicroMinotari> = inputs.iter().map(|v| v.1.output.value()).collect();
         let mut remaining: Vec<usize> = (0..nums.len()).collect();
-        let mut result: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut search = InputSearch::default();
 
         targets.sort_unstable_by_key(|&(v, _)| v);
-        nums.sort_unstable_by_key(|&v| v);
 
         for (target, original_output_idx) in targets {
-            let used = Self::backtrack_subset(&remaining, &nums, target).unwrap_or_default();
+            let allowed = Self::MAX_BACKTRACK_STEPS_PER_BLOCK
+                .saturating_sub(search.steps)
+                .min(Self::MAX_BACKTRACK_STEPS_PER_TARGET);
+            let mut steps_left = allowed;
+            let used = match Self::backtrack_subset(&remaining, &nums, target, &mut steps_left) {
+                Ok(used) => used.unwrap_or_default(),
+                Err(OutOfSteps) => {
+                    search.cut_off = search.cut_off.saturating_add(1);
+                    Vec::new()
+                },
+            };
+            search.steps = search.steps.saturating_add(allowed.saturating_sub(steps_left));
             // Remove used indices from remaining pool
             remaining.retain(|i| !used.contains(i));
-            result.push((original_output_idx, used));
+            search.solutions.push((original_output_idx, used));
         }
 
-        result
+        search
     }
 
-    fn backtrack_subset(pool: &[usize], nums: &[MicroMinotari], target: MicroMinotari) -> Option<Vec<usize>> {
+    /// The indices of a subset of `pool` whose `nums` sum to `target`, if there is one. Each visited node takes one of
+    /// `steps`; `Err` once they run out.
+    fn backtrack_subset(
+        pool: &[usize],
+        nums: &[MicroMinotari],
+        target: MicroMinotari,
+        steps: &mut usize,
+    ) -> Result<Option<Vec<usize>>, OutOfSteps> {
         // Only consider inputs that can possibly contribute
         let mut candidates: Vec<usize> = Vec::new();
         for index in pool {
-            if *nums.get(*index)? <= target {
+            let Some(num) = nums.get(*index) else {
+                return Ok(None);
+            };
+            if *num <= target {
                 candidates.push(*index);
             }
         }
@@ -586,12 +640,13 @@ impl DisplayedTransactionProcessor {
         };
 
         // Quick check: can we even reach the target?
-        if suffix.first()? < &target {
-            return None;
+        if suffix.first().is_none_or(|total| *total < target) {
+            return Ok(None);
         }
 
         let mut assignment = vec![false; vals.len()];
 
+        /// `None` once `steps` run out.
         fn back_track(
             vals: &[MicroMinotari],
             suffix: &[MicroMinotari],
@@ -599,35 +654,37 @@ impl DisplayedTransactionProcessor {
             step: usize,
             current: MicroMinotari,
             target: MicroMinotari,
-        ) -> bool {
+            steps: &mut usize,
+        ) -> Option<bool> {
+            *steps = steps.checked_sub(1)?;
             if current == target {
-                return true;
+                return Some(true);
             }
             if step == vals.len() {
-                return false;
+                return Some(false);
             }
 
             let n = match vals.get(step) {
                 Some(n) => n,
-                None => return false,
+                None => return Some(false),
             };
             let next_step = step.saturating_add(1);
             let rem = match suffix.get(next_step) {
                 Some(rem) => rem,
-                None => return false,
+                None => return Some(false),
             };
 
             // Prune: even taking everything remaining won't reach target.
             // Saturating keeps this an upper bound, so it never prunes a reachable target.
             if current.saturating_add(rem).saturating_add(n) < target {
-                return false;
+                return Some(false);
             }
             // Prune: already over target
             if current > target {
-                return false;
+                return Some(false);
             }
             if assignment.len() <= step {
-                return false;
+                return Some(false);
             }
 
             // Try taking this input
@@ -635,28 +692,25 @@ impl DisplayedTransactionProcessor {
                 && with_n <= target
             {
                 *assignment.get_mut(step).expect("Already checked") = true;
-                if back_track(vals, suffix, assignment, next_step, with_n, target) {
-                    return true;
+                if back_track(vals, suffix, assignment, next_step, with_n, target, steps)? {
+                    return Some(true);
                 }
             }
 
             // Try skipping this input
             *assignment.get_mut(step).expect("Already checked") = false;
-            back_track(vals, suffix, assignment, next_step, current, target)
+            back_track(vals, suffix, assignment, next_step, current, target, steps)
         }
 
-        if back_track(&vals, &suffix, &mut assignment, 0, 0.into(), target) {
-            Some(
-                candidates
-                    .iter()
-                    .zip(&assignment)
-                    .filter(|&(_, &taken)| taken)
-                    .map(|(&orig_idx, _)| orig_idx)
-                    .collect(),
-            )
-        } else {
-            None
-        }
+        let found = back_track(&vals, &suffix, &mut assignment, 0, 0.into(), target, steps).ok_or(OutOfSteps)?;
+        Ok(found.then(|| {
+            candidates
+                .iter()
+                .zip(&assignment)
+                .filter(|&(_, &taken)| taken)
+                .map(|(&orig_idx, _)| orig_idx)
+                .collect()
+        }))
     }
 
     fn handle_unmatched_inputs_outputs(
@@ -1766,7 +1820,7 @@ mod tests {
     fn test_solve_back_track_empty_inputs_empty_targets() {
         let inputs: Vec<(BalanceChange, SpentInput)> = vec![];
         let targets: Vec<(MicroMinotari, usize)> = vec![];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert!(result.is_empty());
     }
 
@@ -1774,7 +1828,7 @@ mod tests {
     fn test_solve_back_track_empty_inputs_with_targets() {
         let inputs: Vec<(BalanceChange, SpentInput)> = vec![];
         let targets = vec![(MicroMinotari::from(100), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         // Should return one entry with empty used-indices (no inputs to match)
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, 0);
@@ -1788,7 +1842,7 @@ mod tests {
             (create_debit_balance_change(1, 200, 10), mock_spent_input(200, 2)),
         ];
         let targets: Vec<(MicroMinotari, usize)> = vec![];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert!(result.is_empty());
     }
 
@@ -1796,7 +1850,7 @@ mod tests {
     fn test_solve_back_track_single_exact_match() {
         let inputs = vec![(create_debit_balance_change(1, 500, 10), mock_spent_input(500, 1))];
         let targets = vec![(MicroMinotari::from(500), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, 0); // output index
         assert_eq!(result[0].1, vec![0]); // input index 0 used
@@ -1810,7 +1864,7 @@ mod tests {
         ];
         // Target 400 cannot be reached (100 + 200 = 300)
         let targets = vec![(MicroMinotari::from(400), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, 0);
         assert!(result[0].1.is_empty()); // no solution found
@@ -1825,7 +1879,7 @@ mod tests {
         ];
         // Target 300: could be input[2] alone, or input[0]+input[1]
         let targets = vec![(MicroMinotari::from(300), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, 0);
         // Verify the solution sums to 300
@@ -1842,7 +1896,7 @@ mod tests {
         ];
         // Two targets: 100 and 200. Both should be satisfiable without overlap.
         let targets = vec![(MicroMinotari::from(100), 0), (MicroMinotari::from(200), 1)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 2);
 
         // Collect all used input indices
@@ -1863,7 +1917,7 @@ mod tests {
             (create_debit_balance_change(1, 100, 10), mock_spent_input(100, 2)),
         ];
         let targets = vec![(MicroMinotari::from(100), 0), (MicroMinotari::from(100), 1)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 2);
         // Both should find a solution
         assert_eq!(result[0].1.len(), 1);
@@ -1881,7 +1935,7 @@ mod tests {
         ];
         // Target = sum of all inputs
         let targets = vec![(MicroMinotari::from(600), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1.len(), 3);
         let total: u64 = result[0].1.iter().map(|&i| inputs[i].1.output.value().as_u64()).sum();
@@ -1892,7 +1946,7 @@ mod tests {
     fn test_solve_back_track_zero_value_target() {
         let inputs = vec![(create_debit_balance_change(1, 100, 10), mock_spent_input(100, 1))];
         let targets = vec![(MicroMinotari::from(0), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         // Zero target is immediately satisfied with no inputs
         assert!(result[0].1.is_empty());
@@ -1906,7 +1960,7 @@ mod tests {
             (create_debit_balance_change(1, 50, 10), mock_spent_input(50, 3)),
         ];
         let targets = vec![(MicroMinotari::from(100), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1.len(), 2);
         let total: u64 = result[0].1.iter().map(|&i| inputs[i].1.output.value().as_u64()).sum();
@@ -1920,7 +1974,7 @@ mod tests {
             .map(|i| (create_debit_balance_change(1, 1, 10), mock_spent_input(1, i)))
             .collect();
         let targets = vec![(MicroMinotari::from(5), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1.len(), 5);
         let total: u64 = result[0].1.iter().map(|&i| inputs[i].1.output.value().as_u64()).sum();
@@ -1935,7 +1989,7 @@ mod tests {
         ];
         // Use non-zero output indices to verify they're preserved
         let targets = vec![(MicroMinotari::from(100), 5), (MicroMinotari::from(200), 9)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 2);
         let output_indices: Vec<usize> = result.iter().map(|r| r.0).collect();
         assert!(output_indices.contains(&5));
@@ -1952,7 +2006,7 @@ mod tests {
         ];
         // Give the large target first in the vec, but it should still process smallest first
         let targets = vec![(MicroMinotari::from(200), 0), (MicroMinotari::from(100), 1)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 2);
         // Both should find solutions since 100 + 200 exactly matches both targets
         let total: u64 = result
@@ -1967,9 +2021,119 @@ mod tests {
     fn test_solve_back_track_single_input_value_one() {
         let inputs = vec![(create_debit_balance_change(1, 1, 10), mock_spent_input(1, 1))];
         let targets = vec![(MicroMinotari::from(1), 0)];
-        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets);
+        let result = DisplayedTransactionProcessor::solve_back_track(&inputs, targets).solutions;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1, vec![0]);
+    }
+
+    // ── search budget tests ─────────────────────────────────────────────────────
+
+    fn inputs_of(values: impl IntoIterator<Item = u64>) -> Vec<(BalanceChange, SpentInput)> {
+        values
+            .into_iter()
+            .map(|value| (create_debit_balance_change(1, value, 10), mock_spent_input(value, 1)))
+            .collect()
+    }
+
+    /// 2, 4, ..., 120: no subset has an odd sum.
+    fn sixty_distinct_even_inputs() -> Vec<(BalanceChange, SpentInput)> {
+        inputs_of((1..=60).map(|i| i * 2))
+    }
+
+    #[test]
+    fn an_unreachable_target_near_half_the_inputs_stops_at_the_target_budget() {
+        // As for any target, the wallet's own change included
+        let search = DisplayedTransactionProcessor::solve_back_track(
+            &sixty_distinct_even_inputs(),
+            vec![(MicroMinotari(1_831), 0)],
+        );
+        assert_eq!(search.solutions, vec![(0, vec![])]);
+        assert_eq!(search.cut_off, 1);
+        assert!(search.steps <= DisplayedTransactionProcessor::MAX_BACKTRACK_STEPS_PER_TARGET);
+    }
+
+    #[test]
+    fn an_unreachable_target_over_identical_inputs_stays_within_the_target_budget() {
+        let search = DisplayedTransactionProcessor::solve_back_track(
+            &inputs_of(std::iter::repeat_n(2, 60)),
+            vec![(MicroMinotari(61), 0)],
+        );
+        assert_eq!(search.solutions, vec![(0, vec![])]);
+        assert!(search.steps <= DisplayedTransactionProcessor::MAX_BACKTRACK_STEPS_PER_TARGET);
+    }
+
+    #[test]
+    fn many_unreachable_targets_stay_within_the_block_budget() {
+        let targets = (0..100usize)
+            .map(|i| (MicroMinotari(1_831 + 2 * i as u64), i))
+            .collect();
+        let started = std::time::Instant::now();
+        let search = DisplayedTransactionProcessor::solve_back_track(&sixty_distinct_even_inputs(), targets);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(search.solutions.len(), 100);
+        assert!(search.solutions.iter().all(|(_, used)| used.is_empty()));
+        assert_eq!(search.cut_off, 100);
+        assert!(search.steps <= DisplayedTransactionProcessor::MAX_BACKTRACK_STEPS_PER_BLOCK);
+    }
+
+    #[test]
+    fn a_real_send_is_still_matched_well_within_the_budget() {
+        let all = inputs_of(1..=500);
+        let search = DisplayedTransactionProcessor::solve_back_track(&all, vec![(MicroMinotari(125_250), 0)]);
+        assert_eq!(search.solutions[0].1.len(), 500);
+        assert!(search.steps < DisplayedTransactionProcessor::MAX_BACKTRACK_STEPS_PER_TARGET / 100);
+
+        // A send of three of the block's unmatched inputs
+        let inputs = sixty_distinct_even_inputs();
+        let search = DisplayedTransactionProcessor::solve_back_track(&inputs, vec![(MicroMinotari(6 + 34 + 84), 0)]);
+        let total: u64 = search.solutions[0]
+            .1
+            .iter()
+            .map(|&i| inputs[i].1.output.value().as_u64())
+            .sum();
+        assert_eq!(total, 124);
+        assert!(search.steps < DisplayedTransactionProcessor::MAX_BACKTRACK_STEPS_PER_TARGET / 100);
+    }
+
+    #[test]
+    fn a_target_out_of_steps_is_unmatched_and_leaves_its_inputs_to_later_targets() {
+        let processor = DisplayedTransactionProcessor::new(100, 3);
+        let accumulator = BlockEventAccumulator::new(1, 50, vec![0u8; 32]);
+        let outputs = vec![
+            // Claims 1_831: unreachable, and searched first
+            (
+                create_credit_balance_change(1, 1, 50),
+                mock_output_claiming(1, 1_830, 0, 2, 50),
+            ),
+            // Claims every input: 3_660
+            (
+                create_credit_balance_change(1, 1, 50),
+                mock_output_claiming(1, 3_659, 0, 3, 50),
+            ),
+        ];
+
+        let result = processor
+            .search_inputs(sixty_distinct_even_inputs(), outputs, &mut Vec::new(), &accumulator)
+            .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result.iter().map(|tx| tx.details.inputs.len()).max(), Some(60));
+        assert!(
+            result
+                .iter()
+                .any(|tx| tx.details.inputs.is_empty() && tx.details.total_credit == MicroMinotari(1))
+        );
+    }
+
+    #[test]
+    fn found_indices_address_unsorted_inputs() {
+        let inputs = inputs_of([300, 100, 200]);
+        let search = DisplayedTransactionProcessor::solve_back_track(&inputs, vec![(MicroMinotari(400), 0)]);
+        let total: u64 = search.solutions[0]
+            .1
+            .iter()
+            .map(|&i| inputs[i].1.output.value().as_u64())
+            .sum();
+        assert_eq!(total, 400);
     }
 
     // ── search_inputs tests ─────────────────────────────────────────────────────
@@ -2218,7 +2382,9 @@ mod tests {
     #[test]
     fn test_backtrack_subset_finds_exact_match() {
         let nums = [MicroMinotari(5), MicroMinotari(3), MicroMinotari(2)];
-        let used = DisplayedTransactionProcessor::backtrack_subset(&[0, 1, 2], &nums, MicroMinotari(7)).unwrap();
+        let used = DisplayedTransactionProcessor::backtrack_subset(&[0, 1, 2], &nums, MicroMinotari(7), &mut 100)
+            .unwrap()
+            .unwrap();
         let total: u64 = used.iter().map(|&i| nums.get(i).unwrap().as_u64()).sum();
         assert_eq!(total, 7);
     }
@@ -2227,7 +2393,10 @@ mod tests {
     fn test_backtrack_subset_input_sum_overflowing_u64_does_not_panic() {
         // The inputs together exceed u64::MAX; only one of them can match the target.
         let nums = [MicroMinotari(u64::MAX), MicroMinotari(u64::MAX - 1), MicroMinotari(1)];
-        let used = DisplayedTransactionProcessor::backtrack_subset(&[0, 1, 2], &nums, MicroMinotari(u64::MAX)).unwrap();
+        let used =
+            DisplayedTransactionProcessor::backtrack_subset(&[0, 1, 2], &nums, MicroMinotari(u64::MAX), &mut 100)
+                .unwrap()
+                .unwrap();
         let total = used
             .iter()
             .try_fold(0u64, |acc, &i| acc.checked_add(nums.get(i).unwrap().as_u64()))
@@ -2238,7 +2407,9 @@ mod tests {
     #[test]
     fn test_backtrack_subset_unreachable_target_is_none() {
         let nums = [MicroMinotari(u64::MAX), MicroMinotari(u64::MAX)];
-        let used = DisplayedTransactionProcessor::backtrack_subset(&[0, 1], &nums, MicroMinotari(u64::MAX - 1));
+        let used =
+            DisplayedTransactionProcessor::backtrack_subset(&[0, 1], &nums, MicroMinotari(u64::MAX - 1), &mut 100)
+                .unwrap();
         assert!(used.is_none());
     }
 

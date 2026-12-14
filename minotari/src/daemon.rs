@@ -61,6 +61,7 @@ use crate::{
     http::WalletHttpClient,
     scan::{self, ScanError, ScanMode},
     tasks::{burn_proof_worker::BurnProofWorker, unlocker::TransactionUnlocker},
+    transactions::burn::proof_files::remove_proof_file,
     webhooks::{
         WebhookTriggerConfig,
         worker::{WebhookWorker, WebhookWorkerConfig},
@@ -235,6 +236,19 @@ impl Daemon {
                     &self.password,
                     self.webhook_trigger_config.as_ref(),
                 )?;
+                // Before the API serves history: a scan may not reach this for as long as the node is unreachable
+                let rollback = crate::check_received_memos(
+                    &mut conn,
+                    &account,
+                    &self.password,
+                    self.webhook_trigger_config.clone(),
+                )
+                .map_err(ScanError::Fatal)?;
+                for (claim_public_key, commitment) in rollback.iter().flat_map(|r| &r.invalidated_burn_proof_files) {
+                    if let Err(error) = remove_proof_file(&self.burn_proofs_dir, claim_public_key, commitment).await {
+                        warn!(error:% = error; "Could not remove invalidated burn proof file");
+                    }
+                }
             }
         }
 

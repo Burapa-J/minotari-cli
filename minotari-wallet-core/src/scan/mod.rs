@@ -168,6 +168,7 @@ pub mod types;
 mod builder;
 mod config;
 mod coordinator;
+mod dh_memo_migration;
 mod exclusive_spend_migration;
 mod scanner_state_manager;
 
@@ -176,6 +177,7 @@ pub use config::DEFAULT_FAST_SYNC_SAFETY_BUFFER;
 pub use config::ScanMode;
 pub use config::ScanRetryConfig;
 pub use config::ScanTimeoutConfig;
+pub use dh_memo_migration::check_received_memos;
 pub use exclusive_spend_migration::check_stored_outputs;
 pub use types::ScanError;
 
